@@ -25,9 +25,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    outputs:
-      prerelease: ${{ steps.version.outputs.prerelease }}
-      apk: ${{ steps.version.outputs.apk }}
     steps:
       - name: Validate release tag
         shell: bash
@@ -51,16 +48,13 @@ jobs:
             echo 'Tag does not match package.json version' >&2
             exit 1
           }
-          prerelease=false
-          if [[ "$version" == *-rc* ]]; then prerelease=true; fi
-          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "apk=wetravel-mobile-$version.apk" >> "$GITHUB_OUTPUT"
 
       - name: Check out pinned desktop web sources
         uses: actions/checkout@v4
         with:
           repository: maanfa/we-travel
-          ref: 757e2f7d089bfbf91874d3c1a54e6965a853005e # desktop v1.0.0-rc3
+          ref: 19ec31e414c3ac0abb9ac0f8dbbd103aa88e1700 # desktop rc3 with tracked build data
           path: .generated/desktop
           persist-credentials: false
 
@@ -159,10 +153,9 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          APK_NAME: ${{ needs.build.outputs.apk }}
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
         shell: bash
         run: |
+          APK_NAME="wetravel-mobile-${RELEASE_TAG#v}.apk"
           args=(--verify-tag --generate-notes --title "WeTravel Mobile $RELEASE_TAG")
-          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease --latest=false); fi
+          if [[ "$RELEASE_TAG" == *-rc* ]]; then args+=(--prerelease --latest=false); fi
           gh release create "$RELEASE_TAG" "release-apk/$APK_NAME" --repo "$GITHUB_REPOSITORY" "${args[@]}"
