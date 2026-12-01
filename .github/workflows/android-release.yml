@@ -1,0 +1,152 @@
+name: Android APK release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      apk: ${{ steps.version.outputs.apk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check tag and package version
+        id: version
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]]; then
+            echo 'Expected vX.Y.Z or vX.Y.Z-rcN' >&2
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$(node -p 'require("./package.json").version')" == "$version" ]] || {
+            echo 'Tag does not match package.json version' >&2
+            exit 1
+          }
+          prerelease=false
+          if [[ "$version" == *-rc* ]]; then prerelease=true; fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "apk=wetravel-mobile-$version.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned desktop web sources
+        uses: actions/checkout@v4
+        with:
+          repository: maanfa/we-travel
+          ref: 757e2f7d089bfbf91874d3c1a54e6965a853005e # desktop v1.0.0-rc3
+          path: .generated/desktop
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.3.1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0'
+
+      - name: Build unsigned APK
+        env:
+          WETRAVEL_WEB_SOURCE: ${{ github.workspace }}/.generated/desktop/apps/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm android:sync
+          cd android
+          bash ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Sign and verify APK
+        env:
+          APK_NAME: ${{ steps.version.outputs.apk }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          for key in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!key}" ]]; then
+              echo "Missing Android signing secret for $key" >&2
+              exit 1
+            fi
+          done
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/wetravel-sign.XXXXXX")"
+          trap 'rm -r -- "$scratch"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$scratch/release.keystore"
+          unset KEYSTORE_BASE64
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          unsigned=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          mkdir -p release-apk
+          apk="release-apk/$APK_NAME"
+          "$tools/zipalign" -f 4 "$unsigned" "$scratch/aligned.apk"
+          "$tools/apksigner" sign --ks "$scratch/release.keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$apk" "$scratch/aligned.apk"
+          unset STORE_PASSWORD KEY_PASSWORD KEY_ALIAS
+          "$tools/apksigner" verify --print-certs "$apk"
+          badging="$("$tools/aapt" dump badging "$apk")"
+          package="${badging%%$'\n'*}"
+          [[ "$package" == "package: name='com.maanfa.wetravel.mobile' "*" versionName='${GITHUB_REF_NAME#v}'"* ]] || {
+            echo 'APK application ID or version does not match' >&2
+            exit 1
+          }
+          python3 - "$apk" <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as apk:
+              names = apk.namelist()
+          abis = {name.split('/')[1] for name in names if name.startswith('lib/') and name.endswith('.so')}
+          if abis - {'arm64-v8a'}:
+              sys.exit(f'Unexpected APK native ABIs: {sorted(abis)}')
+          print('ARM64 native libraries only' if abis else 'No native libraries; APK is ABI-neutral')
+          PY
+          rm -f -- "$apk.idsig"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-apk
+          path: release-apk/${{ steps.version.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-apk
+          path: release-apk
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_NAME: ${{ needs.build.outputs.apk }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        shell: bash
+        run: |
+          args=(--verify-tag --generate-notes --title "WeTravel Mobile $GITHUB_REF_NAME")
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" "release-apk/$APK_NAME" --repo "$GITHUB_REPOSITORY" "${args[@]}"

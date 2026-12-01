@@ -24,6 +24,25 @@ cd android
 
 APK 路径为 `android/app/build/outputs/apk/debug/app-debug.apk`（相对于项目根目录）。这是侧载用调试包；尚未发布到应用商店。
 
+## 推送标签发布 APK
+
+首次发布前，在仓库 **Settings → Secrets and variables → Actions** 添加 4 个 repository secrets：
+
+| Secret | 值 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | 专用 Android 签名 keystore 的 Base64 文本 |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `ANDROID_KEY_ALIAS` | 签名密钥别名 |
+| `ANDROID_KEY_PASSWORD` | 签名密钥密码 |
+
+离线备份同一份签名密钥；不要把密钥、密码或 Base64 放进 Git 或聊天。签名不同的旧调试包不能直接覆盖安装，卸载前先保留原始行程 ZIP。
+
+1. 更新 [package.json](package.json) 的版本，以及 [android/app/build.gradle](android/app/build.gradle) 的 `versionName` 和 `versionCode`。前两者必须与标签一致，`versionCode` 必须比上次发布大。
+2. 提交后打新标签并推送，例如 `v1.0.0-rc3`。已有 `v1.0.0-rc2` 不会自动补跑，不需要移动旧标签。
+3. [发布工作流](.github/workflows/android-release.yml) 固定检出桌面端源码提交，构建、签名和校验 APK，再添加到对应的 GitHub Release。RC 标记为预发布，不占用 Latest。
+
+Release 只上传一个 APK。当前无原生 `.so`，所以包不限制设备架构，支持 ARM64；以后加入原生库时，只允许 `arm64-v8a` 库进入包内。若更新桌面端固定提交，需确认移动端的网页生成脚本仍兼容。
+
 ## 真机验收
 
 1. 导入带图片的 ZIP，切飞行模式，重新打开应用，查看行程、图片和地点地图。
