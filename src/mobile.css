@@ -1,0 +1,56 @@
+/* Android safe-area spacing. */
+#app > div:first-child {
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (width < 64rem) {
+  .mobile-city-rail {
+    padding: 2px;
+    height: clamp(13rem, 36dvh, 21rem);
+  }
+
+  .mobile-city-rail:has(.mobile-city-current.mobile-city-collapsed) {
+    height: 4.5rem;
+  }
+
+  .mobile-place-scroll {
+    overflow: hidden;
+  }
+
+  .mobile-place-content {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding-bottom: 0;
+  }
+
+  .mobile-place-layout {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .mobile-place-cards {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  .mobile-city-rail > .mobile-city-collapsed {
+    height: auto;
+    align-self: flex-start;
+  }
+
+  .mobile-place-map {
+    flex: 0 0 auto;
+    height: min(clamp(8rem, 29dvh, 17rem), 42%);
+    margin-top: 0.5rem;
+  }
+
+  .mobile-city-rail button[aria-expanded] {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
