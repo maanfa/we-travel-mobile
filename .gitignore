@@ -29,3 +29,7 @@ Thumbs.db
 /android/capacitor-cordova-android-plugins/
 /android/capacitor.settings.gradle
 /android/app/capacitor.build.gradle
+
+# Local probes and screenshots
+/.tmp/
+/shots/

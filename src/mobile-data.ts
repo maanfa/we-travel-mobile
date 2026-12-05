@@ -20,8 +20,50 @@ type JsonObject = Record<string, unknown>
 type Trip = JsonObject & { id: string; title: string; startDate: string; createdAt: string }
 type TripDetail = { trip: Trip; items: JsonObject[] }
 type SavedTrip = TripDetail & { id: string; photos: Map<string, Blob> }
-type TripSummary = Trip & { itemCount: number }
+type TripSummary = Trip & {
+  itemCount: number
+  /** 从电脑端同步下来的指纹；没有就是 ZIP 导入或从未同步过 */
+  syncedRev?: string
+  syncedAt?: string
+  /** 电脑端已删除、用户选择保留本地副本 */
+  removedOnDesktop?: boolean
+}
 type Lan = { origin: string; token: string }
+type Pairing = {
+  id: 'current'
+  origin: string
+  token: string
+  pairedAt: string
+  lastCheckedAt?: string
+  lastSyncedAt?: string
+}
+
+/** 一趟待同步的行程：新增 / 有更新 / 电脑端已删除 */
+export interface DesktopUpdate {
+  id: string
+  title: string
+  kind: 'added' | 'updated' | 'removed'
+  itemCount: number
+  attachmentCount: number
+}
+
+export interface UpdateReport {
+  /** 电脑端没有 /api/rev 时为 false，只能全量同步 */
+  supported: boolean
+  origin: string
+  added: DesktopUpdate[]
+  updated: DesktopUpdate[]
+  removed: DesktopUpdate[]
+  unchanged: number
+  checkedAt: string
+}
+
+export interface SyncResult {
+  trips: number
+  photos: number
+  photosSkipped: number
+  bytes: number
+}
 type Route = { kind: 'health' } | { kind: 'list' } | { kind: 'detail'; id: string } | { kind: 'photo'; id: string; name: string }
 type ZipEntry = { name: string; start: number; end: number; length: number; method: number; crc: number }
 
@@ -68,10 +110,12 @@ function apiPath(r: Route): string {
 function database(): Promise<IDBDatabase> {
   if (!dbPromise) {
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open('wetravel-mobile', 1)
+      const request = indexedDB.open('wetravel-mobile', 2)
       request.onupgradeneeded = () => {
-        request.result.createObjectStore('details', { keyPath: 'id' })
-        request.result.createObjectStore('summaries', { keyPath: 'id' })
+        const db = request.result
+        if (!db.objectStoreNames.contains('details')) db.createObjectStore('details', { keyPath: 'id' })
+        if (!db.objectStoreNames.contains('summaries')) db.createObjectStore('summaries', { keyPath: 'id' })
+        if (!db.objectStoreNames.contains('pairing')) db.createObjectStore('pairing', { keyPath: 'id' })
       }
       request.onerror = () => reject(request.error)
       request.onsuccess = () => {
@@ -286,7 +330,7 @@ async function primeLanPhotos(link: Lan, id: string, payload: unknown): Promise<
   if (server === link) cacheImages(id, photos)
 }
 
-/** Current source. The paired address and token are intentionally session-only. */
+/** Current source: live read from the paired desktop, or the local snapshot. */
 export function mobileMode(): 'local' | 'lan' {
   return server ? 'lan' : 'local'
 }
@@ -295,6 +339,81 @@ export function useMobileLocal(): void {
   selection++
   if (server) clearImages()
   server = undefined
+}
+
+async function readPairing(): Promise<Pairing | undefined> {
+  const db = await database()
+  const row = await idbResult<Pairing | undefined>(
+    db.transaction('pairing').objectStore('pairing').get('current'),
+  )
+  return row && row.id === 'current' && typeof row.origin === 'string' ? row : undefined
+}
+
+async function writePairing(row: Pairing): Promise<void> {
+  const db = await database()
+  const tx = db.transaction('pairing', 'readwrite')
+  const done = idbDone(tx)
+  tx.objectStore('pairing').put(row)
+  await done
+}
+
+async function dropPairing(): Promise<void> {
+  const db = await database()
+  const tx = db.transaction('pairing', 'readwrite')
+  const done = idbDone(tx)
+  tx.objectStore('pairing').delete('current')
+  await done
+}
+
+async function touchPairing(patch: Partial<Pick<Pairing, 'lastCheckedAt' | 'lastSyncedAt'>>): Promise<void> {
+  const row = await readPairing()
+  if (row) await writePairing({ ...row, ...patch })
+}
+
+/** Paired desktop address (no token) plus sync timestamps, for display. */
+export async function pairingInfo(): Promise<
+  { origin: string; pairedAt: string; lastCheckedAt?: string; lastSyncedAt?: string } | undefined
+> {
+  const row = await readPairing()
+  return row
+    ? { origin: row.origin, pairedAt: row.pairedAt, lastCheckedAt: row.lastCheckedAt, lastSyncedAt: row.lastSyncedAt }
+    : undefined
+}
+
+/** Forget the pairing and its read token, and return to the local snapshot. */
+export async function forgetPairing(): Promise<void> {
+  selection++
+  if (server) clearImages()
+  server = undefined
+  await dropPairing()
+}
+
+/**
+ * Restore a stored pairing at startup. A network failure keeps the pairing (retry later);
+ * an expired token drops it. Returns the resulting mode.
+ */
+export async function restorePairing(): Promise<'local' | 'lan'> {
+  const row = await readPairing()
+  if (!row) return 'local'
+  const link: Lan = { origin: row.origin, token: row.token }
+  const attempt = ++selection
+  try {
+    const response = await lanJson(link, '/api/trips')
+    if (response.status === 401) {
+      await dropPairing()
+      return 'local'
+    }
+    if (!response.ok) return 'local'
+    const data: unknown = await response.json().catch(() => null)
+    if (!isObject(data) || !Array.isArray(data.trips)) return 'local'
+    if (attempt !== selection) return mobileMode()
+    clearImages()
+    server = link
+    return 'lan'
+  } catch {
+    // 电脑不在同一局域网：留着配对，下次再试
+    return 'local'
+  }
 }
 
 /** Validate real list access (health is public); failed pairing leaves current source intact. */
@@ -309,6 +428,244 @@ export async function setMobileServer(input: string): Promise<void> {
   if (attempt !== selection) throw new Error('配对已取消')
   clearImages()
   server = link
+  await writePairing({ id: 'current', origin: link.origin, token: link.token, pairedAt: new Date().toISOString() })
+}
+
+async function pairedLink(): Promise<Lan> {
+  if (server) return server
+  const row = await readPairing()
+  if (!row) throw new Error('还没有配对电脑，请先扫码或粘贴配对链接')
+  return { origin: row.origin, token: row.token }
+}
+
+/** 电脑端指纹表；旧版本电脑没有 /api/rev 时返回空表。 */
+async function fetchRevisions(link: Lan): Promise<Map<string, string>> {
+  const revisions = new Map<string, string>()
+  const response = await lanJson(link, '/api/rev').catch(() => undefined)
+  if (!response?.ok) return revisions
+  const data: unknown = await response.json().catch(() => null)
+  if (!isObject(data) || !Array.isArray(data.trips)) return revisions
+  for (const row of data.trips) {
+    if (isObject(row) && typeof row.id === 'string' && typeof row.rev === 'string') revisions.set(row.id, row.rev)
+  }
+  return revisions
+}
+
+/** 对比电脑端指纹与本地快照，列出新增 / 有更新 / 电脑端已删除的行程。 */
+export async function checkDesktopUpdates(): Promise<UpdateReport> {
+  const link = await pairedLink()
+  const [revResponse, listResponse] = await Promise.all([
+    lanJson(link, '/api/rev').catch(() => undefined),
+    lanJson(link, '/api/trips'),
+  ])
+  if (listResponse.status === 401 || revResponse?.status === 401) {
+    throw new Error('配对链接已失效，请从电脑端获取新链接')
+  }
+  if (!listResponse.ok) throw new Error(`无法连接 WeTravel（HTTP ${listResponse.status}）`)
+  const listData: unknown = await listResponse.json().catch(() => null)
+  if (!isObject(listData) || !Array.isArray(listData.trips)) throw new Error('地址未返回 WeTravel 行程列表')
+  const titles = new Map<string, string>()
+  for (const row of listData.trips) {
+    if (isObject(row) && typeof row.id === 'string' && typeof row.title === 'string') titles.set(row.id, row.title)
+  }
+  const checkedAt = new Date().toISOString()
+  await touchPairing({ lastCheckedAt: checkedAt })
+
+  const empty: UpdateReport = {
+    supported: false,
+    origin: link.origin,
+    added: [],
+    updated: [],
+    removed: [],
+    unchanged: 0,
+    checkedAt,
+  }
+  if (!revResponse?.ok) return empty
+  const revData: unknown = await revResponse.json().catch(() => null)
+  if (!isObject(revData) || !Array.isArray(revData.trips)) return empty
+
+  const db = await database()
+  const local = await idbResult<TripSummary[]>(db.transaction('summaries').objectStore('summaries').getAll())
+  const localById = new Map(local.map((row) => [row.id, row]))
+  const seen = new Set<string>()
+  const added: DesktopUpdate[] = []
+  const updated: DesktopUpdate[] = []
+  let unchanged = 0
+  for (const row of revData.trips) {
+    if (!isObject(row) || typeof row.id !== 'string' || typeof row.rev !== 'string') continue
+    seen.add(row.id)
+    const mine = localById.get(row.id)
+    const entry: DesktopUpdate = {
+      id: row.id,
+      title: titles.get(row.id) ?? mine?.title ?? '未命名行程',
+      kind: 'added',
+      itemCount: typeof row.itemCount === 'number' ? row.itemCount : 0,
+      attachmentCount: typeof row.attachmentCount === 'number' ? row.attachmentCount : 0,
+    }
+    if (!mine) added.push(entry)
+    else if (mine.syncedRev !== row.rev) updated.push({ ...entry, kind: 'updated' })
+    else unchanged++
+  }
+  const removed: DesktopUpdate[] = []
+  for (const row of local) {
+    // 只管同步下来的行程；ZIP 导入、电脑端本来就没有的不提示
+    if (seen.has(row.id) || row.removedOnDesktop || row.syncedRev === undefined) continue
+    removed.push({ id: row.id, title: row.title, kind: 'removed', itemCount: row.itemCount, attachmentCount: 0 })
+  }
+  return { supported: true, origin: link.origin, added, updated, removed, unchanged, checkedAt }
+}
+
+/** ZIP 导入与电脑端同步共用的行程归一化，规则只有这一份。 */
+function normalizeTrip(raw: JsonObject, id: string): Trip {
+  const trip: Trip = {
+    ...raw,
+    id,
+    title: typeof raw.title === 'string' ? raw.title : '',
+    startDate: typeof raw.startDate === 'string' ? raw.startDate : '',
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+  }
+  delete trip.itemCount
+  for (const key of ['origins', 'destinations', 'returns', 'cities', 'journeys']) {
+    if (!Array.isArray(trip[key])) trip[key] = []
+  }
+  return trip
+}
+
+async function fetchTripDetail(link: Lan, id: string): Promise<{ trip: Trip; items: JsonObject[] }> {
+  const response = await lanJson(link, `/api/trips/${id}`)
+  if (response.status === 401) throw new Error('配对链接已失效，请从电脑端获取新链接')
+  if (!response.ok) throw new Error(`读取行程失败（HTTP ${response.status}）`)
+  const text = await response.text()
+  if (text.length > MAX_JSON_BYTES) throw new Error('行程数据超过移动端大小限制')
+  let payload: unknown
+  try {
+    payload = JSON.parse(text) as unknown
+  } catch {
+    throw new Error('电脑返回的行程数据无法解析')
+  }
+  if (!isObject(payload) || !isObject(payload.trip) || payload.trip.id !== id ||
+      !Array.isArray(payload.items) || !payload.items.every(isObject)) {
+    throw new Error('电脑返回的行程数据无效')
+  }
+  return { trip: normalizeTrip(payload.trip, id), items: payload.items }
+}
+
+async function fetchTripPhotos(
+  link: Lan,
+  id: string,
+  payload: unknown,
+  keep: ReadonlyMap<string, Blob> | undefined,
+  result: SyncResult,
+): Promise<Map<string, Blob>> {
+  const photos = new Map<string, Blob>()
+  const names = referencedPhotos(payload)
+  let cursor = 0
+  let size = 0
+  async function worker(): Promise<void> {
+    while (cursor < names.length) {
+      const name = names[cursor++]!
+      const blob = await lanPhoto(link, id, name)
+      if (!blob) {
+        // 拉不到就沿用本地旧图，别把已经有的照片弄丢
+        const old = keep?.get(name)
+        if (old) photos.set(name, old)
+        else result.photosSkipped++
+        continue
+      }
+      if (photos.size >= MAX_PHOTOS || size + blob.size > MAX_EXPANDED_BYTES) {
+        result.photosSkipped++
+        continue
+      }
+      size += blob.size
+      photos.set(name, blob)
+      result.photos++
+      result.bytes += blob.size
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, names.length) }, worker))
+  return photos
+}
+
+/**
+ * 把电脑端的行程整趟拉到本地（单向快照，电脑端覆盖手机）。
+ * 不传 ids 就是全量同步；旧版本电脑没有指纹时也走这条路。
+ */
+export async function syncFromDesktop(
+  options: { ids?: string[]; photos?: boolean; onProgress?: (done: number, total: number) => void } = {},
+): Promise<SyncResult> {
+  const link = await pairedLink()
+  const withPhotos = options.photos !== false
+  let ids = options.ids
+  if (!ids) {
+    const response = await lanJson(link, '/api/trips')
+    if (response.status === 401) throw new Error('配对链接已失效，请从电脑端获取新链接')
+    if (!response.ok) throw new Error(`无法连接 WeTravel（HTTP ${response.status}）`)
+    const data: unknown = await response.json().catch(() => null)
+    if (!isObject(data) || !Array.isArray(data.trips)) throw new Error('地址未返回 WeTravel 行程列表')
+    ids = data.trips
+      .filter((row): row is { id: string } => isObject(row) && typeof row.id === 'string' && ID.test(row.id))
+      .map((row) => row.id)
+  }
+  const revisions = await fetchRevisions(link)
+  const db = await database()
+  const result: SyncResult = { trips: 0, photos: 0, photosSkipped: 0, bytes: 0 }
+  let done = 0
+  for (const id of ids) {
+    options.onProgress?.(done, ids.length)
+    if (!ID.test(id)) throw new Error('非法的行程 id')
+    const detail = await fetchTripDetail(link, id)
+    const existing = await idbResult<SavedTrip | undefined>(
+      db.transaction('details').objectStore('details').get(id),
+    )
+    const photos = withPhotos
+      ? await fetchTripPhotos(link, id, { trip: detail.trip, items: detail.items }, existing?.photos, result)
+      // 关掉照片开关时不动本地已有的照片，只更新文字数据
+      : new Map<string, Blob>(existing?.photos ?? [])
+    const syncedAt = new Date().toISOString()
+    const tx = db.transaction(['details', 'summaries'], 'readwrite')
+    const finished = idbDone(tx)
+    tx.objectStore('details').put({ id, trip: detail.trip, items: detail.items, photos } satisfies SavedTrip)
+    tx.objectStore('summaries').put({
+      ...detail.trip,
+      itemCount: detail.items.length,
+      syncedRev: revisions.get(id),
+      syncedAt,
+      removedOnDesktop: false,
+    } satisfies TripSummary)
+    await finished
+    clearImages(id)
+    result.trips++
+    done++
+  }
+  options.onProgress?.(done, ids.length)
+  await touchPairing({ lastSyncedAt: new Date().toISOString() })
+  return result
+}
+
+/** 电脑端已删除、用户选「覆盖」：删掉本地副本。 */
+export async function removeLocalTrip(id: string): Promise<void> {
+  if (!ID.test(id)) throw new Error('非法的行程 id')
+  const db = await database()
+  const tx = db.transaction(['details', 'summaries'], 'readwrite')
+  const done = idbDone(tx)
+  tx.objectStore('details').delete(id)
+  tx.objectStore('summaries').delete(id)
+  await done
+  clearImages(id)
+}
+
+/** 电脑端已删除、用户选「拒绝」：保留本地副本，之后不再重复提示。 */
+export async function keepLocalTrip(id: string): Promise<void> {
+  if (!ID.test(id)) throw new Error('非法的行程 id')
+  const db = await database()
+  const row = await idbResult<TripSummary | undefined>(
+    db.transaction('summaries').objectStore('summaries').get(id),
+  )
+  if (!row) return
+  const tx = db.transaction('summaries', 'readwrite')
+  const done = idbDone(tx)
+  tx.objectStore('summaries').put({ ...row, removedOnDesktop: true } satisfies TripSummary)
+  await done
 }
 
 /** Resolve a previously read trip's attachment to a safe object URL. Missing photos return ''. */
@@ -483,15 +840,7 @@ function archiveTrips(zip: Uint8Array): SavedTrip[] {
     const doc = itemsEntry ? readJson(zip, itemsEntry) : { items: [] }
     if (!isObject(raw) || raw.id !== id || typeof raw.title !== 'string' || !raw.title.trim() ||
         !isObject(doc) || !Array.isArray(doc.items) || !doc.items.every(isObject)) malformed(`行程 ${id} 的数据无效`)
-    const trip: Trip = {
-      ...raw, id, title: raw.title,
-      startDate: typeof raw.startDate === 'string' ? raw.startDate : '',
-      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
-    }
-    delete trip.itemCount
-    for (const key of ['origins', 'destinations', 'returns', 'cities', 'journeys']) {
-      if (!Array.isArray(trip[key])) trip[key] = []
-    }
+    const trip = normalizeTrip(raw, id)
     trips.set(id, { id, trip, items: doc.items, photos: new Map() })
   }
   const photoCounts = new Map<string, number>()

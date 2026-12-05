@@ -54,7 +54,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: maanfa/we-travel
-          ref: 19ec31e414c3ac0abb9ac0f8dbbd103aa88e1700 # desktop rc3 with tracked build data
+          ref: 0d09fbda5140cb37a1a669d73defbcb4f5e74632 # desktop rc4 (/api/rev) with tracked build data
           path: .generated/desktop
           persist-credentials: false
 

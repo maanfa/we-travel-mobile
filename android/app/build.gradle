@@ -7,8 +7,8 @@ android {
         applicationId "com.maanfa.wetravel.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 4
-        versionName "1.0.0-rc3"
+        versionCode 5
+        versionName "1.0.0-rc4"
         ndk {
             // Keep ARM64 only if a dependency introduces native libraries.
             abiFilters 'arm64-v8a'
